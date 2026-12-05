@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.1
+
+### Fixed
+
+- The OTP attempt limit could be bypassed with concurrent requests: parallel wrong guesses all
+  read the same `attempts` value, so the 4-guess cap stopped limiting anything. Each verification
+  now claims an attempt atomically
+  (`UPDATE ... SET attempts = attempts + 1 WHERE id = $1 AND attempts < 4 RETURNING attempts`)
+  before comparing the code, and is refused once the limit is spent. Both backends.
+- OTP codes and magic-link tokens are now consumed atomically: of several parallel requests with
+  the right code or token, exactly one signs in.
+
 ## 0.6.0
 
 ### Added

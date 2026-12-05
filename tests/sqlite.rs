@@ -29,6 +29,21 @@ impl TestBackend for Sqlite {
             .await
             .unwrap();
     }
+
+    async fn log_attempt_updates(pool: &SqlitePool) {
+        sqlx::raw_sql(
+            "CREATE TABLE attempt_log (attempts INTEGER NOT NULL);
+             CREATE TRIGGER log_attempt AFTER UPDATE OF attempts ON verification
+             BEGIN INSERT INTO attempt_log VALUES (NEW.attempts); END;",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn attempt_updates(pool: &SqlitePool) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM attempt_log").fetch_one(pool).await.unwrap()
+    }
 }
 
 /// A fresh in-memory database with the FutureAuth schema.
@@ -222,6 +237,26 @@ async fn concurrent_metadata_merges_do_not_lose_updates() {
     for i in 0..20 {
         assert_eq!(object[&format!("k{i}")], i);
     }
+    pool.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_wrong_guesses_are_capped() {
+    let db = TempDb::new();
+    let pool = db.pool(8).await;
+    let fa = common::auth(pool.clone());
+    fa.ensure_tables().await.unwrap();
+    common::concurrent_wrong_guesses_are_capped(fa).await;
+    pool.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_correct_codes_are_single_use() {
+    let db = TempDb::new();
+    let pool = db.pool(8).await;
+    let fa = common::auth(pool.clone());
+    fa.ensure_tables().await.unwrap();
+    common::concurrent_correct_codes_are_single_use(fa).await;
     pool.close().await;
 }
 

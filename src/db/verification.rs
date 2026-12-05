@@ -35,7 +35,7 @@ pub async fn create<DB: Backend>(
     replace(pool, identifier, code, ttl, VerificationKind::Otp).await
 }
 
-/// Maximum number of failed verification attempts before the code is invalidated.
+/// Maximum number of verification attempts per code; the code is invalidated once they are used up.
 const MAX_ATTEMPTS: i32 = 4;
 
 pub async fn verify<DB: Backend>(pool: &Pool<DB>, identifier: &str, code: &str) -> Result<()> {
@@ -49,21 +49,28 @@ pub async fn verify<DB: Backend>(pool: &Pool<DB>, identifier: &str, code: &str) 
         return Err(FutureAuthError::OtpExpired);
     }
 
+    // Claim an attempt atomically *before* comparing, so concurrent guesses can't all
+    // read the same count: at most MAX_ATTEMPTS comparisons ever run per code.
+    let Some(attempts) = DB::claim_verification_attempt(pool, &v.id, MAX_ATTEMPTS).await? else {
+        // Attempts used up (or the code was consumed meanwhile). Make sure it is gone.
+        DB::delete_verification(pool, &v.id).await?;
+        return Err(FutureAuthError::OtpMaxAttempts);
+    };
+
     let provided_hash = hashing::hash_secret(code);
     if !hashing::constant_time_eq(v.code_hash.as_bytes(), provided_hash.as_bytes()) {
-        let new_attempts = v.attempts + 1;
-        if new_attempts >= MAX_ATTEMPTS {
+        if attempts >= MAX_ATTEMPTS {
             // Too many failed attempts — invalidate the code entirely
             DB::delete_verification(pool, &v.id).await?;
             return Err(FutureAuthError::OtpMaxAttempts);
         }
-        // Increment attempt counter
-        DB::set_verification_attempts(pool, &v.id, new_attempts).await?;
         return Err(FutureAuthError::InvalidOtp);
     }
 
-    // Correct code — delete it (single-use)
-    DB::delete_verification(pool, &v.id).await?;
+    // Correct code — consume it. Only the request that deletes the row succeeds (single use).
+    if !DB::delete_verification(pool, &v.id).await? {
+        return Err(FutureAuthError::InvalidOtp);
+    }
 
     Ok(())
 }
@@ -91,8 +98,10 @@ pub async fn verify_magic_link<DB: Backend>(pool: &Pool<DB>, token: &str) -> Res
         return Err(FutureAuthError::MagicLinkExpired);
     }
 
-    // Delete the token (single-use)
-    DB::delete_verification(pool, &v.id).await?;
+    // Consume the token: only the request that deletes the row succeeds (single use).
+    if !DB::delete_verification(pool, &v.id).await? {
+        return Err(FutureAuthError::InvalidMagicLink);
+    }
 
     Ok(v.identifier)
 }

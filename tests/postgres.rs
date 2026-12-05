@@ -33,6 +33,23 @@ impl TestBackend for Postgres {
             .await
             .unwrap();
     }
+
+    async fn log_attempt_updates(pool: &PgPool) {
+        sqlx::raw_sql(
+            "CREATE TABLE attempt_log (attempts INTEGER NOT NULL);
+             CREATE FUNCTION log_attempt() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN INSERT INTO attempt_log VALUES (NEW.attempts); RETURN NEW; END $$;
+             CREATE TRIGGER log_attempt AFTER UPDATE OF attempts ON verification
+             FOR EACH ROW EXECUTE FUNCTION log_attempt();",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn attempt_updates(pool: &PgPool) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM attempt_log").fetch_one(pool).await.unwrap()
+    }
 }
 
 struct TestDb {
@@ -117,6 +134,20 @@ async fn metadata_flow() {
 async fn cleanup_flow() {
     let Some(db) = TestDb::new().await else { return };
     common::cleanup_flow(&*db.auth).await;
+    db.drop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_wrong_guesses_are_capped() {
+    let Some(db) = TestDb::new().await else { return };
+    common::concurrent_wrong_guesses_are_capped(db.auth.clone()).await;
+    db.drop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_correct_codes_are_single_use() {
+    let Some(db) = TestDb::new().await else { return };
+    common::concurrent_correct_codes_are_single_use(db.auth.clone()).await;
     db.drop().await;
 }
 

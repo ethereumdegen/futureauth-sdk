@@ -348,21 +348,23 @@ impl Queries for Sqlite {
         Ok(row)
     }
 
-    async fn delete_verification(pool: &SqlitePool, id: &str) -> Result<()> {
-        sqlx::query("DELETE FROM verification WHERE id = $1")
+    async fn delete_verification(pool: &SqlitePool, id: &str) -> Result<bool> {
+        let result = sqlx::query("DELETE FROM verification WHERE id = $1")
             .bind(id)
             .execute(pool)
             .await?;
-        Ok(())
+        Ok(result.rows_affected() > 0)
     }
 
-    async fn set_verification_attempts(pool: &SqlitePool, id: &str, attempts: i32) -> Result<()> {
-        sqlx::query("UPDATE verification SET attempts = $1 WHERE id = $2")
-            .bind(attempts)
-            .bind(id)
-            .execute(pool)
-            .await?;
-        Ok(())
+    async fn claim_verification_attempt(pool: &SqlitePool, id: &str, max: i32) -> Result<Option<i32>> {
+        let attempts = sqlx::query_scalar(
+            "UPDATE verification SET attempts = attempts + 1 WHERE id = $1 AND attempts < $2 RETURNING attempts",
+        )
+        .bind(id)
+        .bind(max)
+        .fetch_optional(pool)
+        .await?;
+        Ok(attempts)
     }
 
     async fn delete_expired_verifications(pool: &SqlitePool) -> Result<u64> {

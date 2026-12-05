@@ -11,11 +11,17 @@ use serde_json::json;
 use sqlx::Pool;
 
 const MINUTE: Duration = Duration::from_secs(60);
+/// `futureauth`'s per-code attempt limit (private there).
+const MAX_ATTEMPTS: i64 = 4;
 
 /// Raw-SQL helpers the public API deliberately doesn't expose.
 pub trait TestBackend: Backend {
     fn attempts(pool: &Pool<Self>, identifier: &str) -> impl Future<Output = Option<i32>>;
     fn insert_unverified_user(pool: &Pool<Self>, id: &str, email: Option<&str>, phone: Option<&str>) -> impl Future<Output = ()>;
+    /// Install a trigger that logs every `UPDATE` of `verification.attempts` into `attempt_log`.
+    fn log_attempt_updates(pool: &Pool<Self>) -> impl Future<Output = ()>;
+    /// Rows in `attempt_log`: how many guesses were counted (one per evaluated guess).
+    fn attempt_updates(pool: &Pool<Self>) -> impl Future<Output = i64>;
 }
 
 pub fn auth<DB: Backend>(pool: Pool<DB>) -> Arc<FutureAuth<DB>> {
@@ -151,6 +157,56 @@ pub async fn magic_link_flow<DB: TestBackend>(fa: &FutureAuth<DB>) {
     tick().await;
     assert!(matches!(fa.verify_magic_link("token-4", None, None).await, Err(FutureAuthError::MagicLinkExpired)));
     assert!(matches!(fa.verify_magic_link("token-4", None, None).await, Err(FutureAuthError::InvalidMagicLink)));
+}
+
+/// Run `n` concurrent calls of `f` on separate tasks; results in spawn order.
+async fn concurrently<DB, T, F, Fut>(fa: &Arc<FutureAuth<DB>>, n: usize, f: F) -> Vec<T>
+where
+    DB: Backend,
+    T: Send + 'static,
+    F: Fn(Arc<FutureAuth<DB>>) -> Fut,
+    Fut: Future<Output = T> + Send + 'static,
+{
+    let tasks: Vec<_> = (0..n).map(|_| tokio::spawn(f(fa.clone()))).collect();
+    let mut results = Vec::with_capacity(n);
+    for task in tasks {
+        results.push(task.await.unwrap());
+    }
+    results
+}
+
+/// 20 parallel wrong guesses: only `MAX_ATTEMPTS` are evaluated, then the code is gone.
+pub async fn concurrent_wrong_guesses_are_capped<DB: TestBackend>(fa: Arc<FutureAuth<DB>>) {
+    let email = "race@example.com";
+    DB::log_attempt_updates(&fa.pool).await;
+    fa.store_otp(email, "123456", MINUTE).await.unwrap();
+
+    let results = concurrently(&fa, 20, |fa| async move { fa.verify_otp(email, "000000", None, None).await.map(|_| ()) }).await;
+    for result in &results {
+        assert!(
+            matches!(result, Err(FutureAuthError::InvalidOtp | FutureAuthError::OtpMaxAttempts)),
+            "{result:?}"
+        );
+    }
+    assert_eq!(DB::attempt_updates(&fa.pool).await, MAX_ATTEMPTS);
+    assert_eq!(DB::attempts(&fa.pool, email).await, None);
+    // The limit is spent: even the right code is refused now.
+    assert!(fa.verify_otp(email, "123456", None, None).await.is_err());
+}
+
+/// Parallel submissions of the right OTP / magic link: exactly one signs in.
+pub async fn concurrent_correct_codes_are_single_use<DB: TestBackend>(fa: Arc<FutureAuth<DB>>) {
+    let email = "once@example.com";
+    fa.store_otp(email, "123456", MINUTE).await.unwrap();
+    let otp = concurrently(&fa, 10, |fa| async move { fa.verify_otp(email, "123456", None, None).await.map(|_| ()) }).await;
+    assert_eq!(otp.iter().filter(|r| r.is_ok()).count(), 1, "{otp:?}");
+
+    fa.store_magic_link(email, "link-token", MINUTE).await.unwrap();
+    let link = concurrently(&fa, 10, |fa| async move { fa.verify_magic_link("link-token", None, None).await.map(|_| ()) }).await;
+    assert_eq!(link.iter().filter(|r| r.is_ok()).count(), 1, "{link:?}");
+    assert!(link
+        .iter()
+        .all(|r| matches!(r, Ok(()) | Err(FutureAuthError::InvalidMagicLink))));
 }
 
 pub async fn session_flow<DB: TestBackend>(fa: &FutureAuth<DB>) {

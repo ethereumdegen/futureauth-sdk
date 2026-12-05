@@ -92,8 +92,11 @@ pub(crate) mod private {
         ) -> impl Future<Output = Result<Verification>> + Send;
         fn find_otp(pool: &Pool<Self>, identifier: &str) -> impl Future<Output = Result<Option<Verification>>> + Send;
         fn find_magic_link(pool: &Pool<Self>, code_hash: &str) -> impl Future<Output = Result<Option<Verification>>> + Send;
-        fn delete_verification(pool: &Pool<Self>, id: &str) -> impl Future<Output = Result<()>> + Send;
-        fn set_verification_attempts(pool: &Pool<Self>, id: &str, attempts: i32) -> impl Future<Output = Result<()>> + Send;
+        /// Delete the row; `true` if this call deleted it (so a caller can consume it exactly once).
+        fn delete_verification(pool: &Pool<Self>, id: &str) -> impl Future<Output = Result<bool>> + Send;
+        /// Atomically add one attempt to the row if it has fewer than `max` attempts. Returns the new
+        /// count, or `None` when the row is gone or already at `max`.
+        fn claim_verification_attempt(pool: &Pool<Self>, id: &str, max: i32) -> impl Future<Output = Result<Option<i32>>> + Send;
         fn delete_expired_verifications(pool: &Pool<Self>) -> impl Future<Output = Result<u64>> + Send;
     }
 }
