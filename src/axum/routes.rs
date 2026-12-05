@@ -10,7 +10,7 @@ use ::axum::{
 use serde::{Deserialize, Serialize};
 
 use crate::models::OtpChannel;
-use crate::FutureAuth;
+use crate::{Backend, FutureAuth};
 
 #[derive(Deserialize)]
 struct SendOtpRequest {
@@ -53,27 +53,40 @@ struct ErrorResponse {
 ///     .with_state(app_state);
 /// ```
 ///
+/// Works with either backend: pass an `Arc<FutureAuth>` (Postgres) or an
+/// `Arc<FutureAuth<Sqlite>>`. The router carries its own state, so it merges into
+/// a `Router<S>` for any app state `S`.
+///
 /// Provides:
 /// - `POST /api/auth/send-otp`
 /// - `POST /api/auth/verify-otp`
+/// - `POST /api/auth/send-magic-link`
+/// - `POST /api/auth/verify-magic-link`
 /// - `GET  /api/auth/session`
 /// - `POST /api/auth/sign-out`
-pub fn auth_router<S>(futureauth: Arc<FutureAuth>) -> Router<S>
+pub fn auth_router<S>(futureauth: Arc<FutureAuth<impl Backend>>) -> Router<S>
 where
-    S: Clone + Send + Sync + 'static + AsRef<Arc<FutureAuth>>,
+    S: Clone + Send + Sync + 'static,
+{
+    router(futureauth)
+}
+
+fn router<S, DB: Backend>(futureauth: Arc<FutureAuth<DB>>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
 {
     Router::new()
-        .route("/api/auth/send-otp", post(send_otp))
-        .route("/api/auth/verify-otp", post(verify_otp))
-        .route("/api/auth/send-magic-link", post(send_magic_link))
-        .route("/api/auth/verify-magic-link", post(verify_magic_link))
-        .route("/api/auth/session", get(get_session))
-        .route("/api/auth/sign-out", post(sign_out))
+        .route("/api/auth/send-otp", post(send_otp::<DB>))
+        .route("/api/auth/verify-otp", post(verify_otp::<DB>))
+        .route("/api/auth/send-magic-link", post(send_magic_link::<DB>))
+        .route("/api/auth/verify-magic-link", post(verify_magic_link::<DB>))
+        .route("/api/auth/session", get(get_session::<DB>))
+        .route("/api/auth/sign-out", post(sign_out::<DB>))
         .with_state(futureauth)
 }
 
-async fn send_otp(
-    State(futureauth): State<Arc<FutureAuth>>,
+async fn send_otp<DB: Backend>(
+    State(futureauth): State<Arc<FutureAuth<DB>>>,
     Json(body): Json<SendOtpRequest>,
 ) -> impl IntoResponse {
     let (channel, destination) = match (&body.email, &body.phone) {
@@ -105,8 +118,8 @@ async fn send_otp(
     }
 }
 
-async fn verify_otp(
-    State(futureauth): State<Arc<FutureAuth>>,
+async fn verify_otp<DB: Backend>(
+    State(futureauth): State<Arc<FutureAuth<DB>>>,
     headers: HeaderMap,
     Json(body): Json<VerifyOtpRequest>,
 ) -> impl IntoResponse {
@@ -181,8 +194,8 @@ async fn verify_otp(
     }
 }
 
-async fn get_session(
-    State(futureauth): State<Arc<FutureAuth>>,
+async fn get_session<DB: Backend>(
+    State(futureauth): State<Arc<FutureAuth<DB>>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
     let cookie_header = headers
@@ -216,8 +229,8 @@ async fn get_session(
     }
 }
 
-async fn sign_out(
-    State(futureauth): State<Arc<FutureAuth>>,
+async fn sign_out<DB: Backend>(
+    State(futureauth): State<Arc<FutureAuth<DB>>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
     let cookie_header = headers
@@ -238,8 +251,8 @@ async fn sign_out(
     (StatusCode::OK, [("set-cookie", clear)], Json(serde_json::json!({ "ok": true })))
 }
 
-async fn send_magic_link(
-    State(futureauth): State<Arc<FutureAuth>>,
+async fn send_magic_link<DB: Backend>(
+    State(futureauth): State<Arc<FutureAuth<DB>>>,
     Json(body): Json<SendMagicLinkRequest>,
 ) -> impl IntoResponse {
     match futureauth.send_magic_link(&body.email).await {
@@ -257,8 +270,8 @@ async fn send_magic_link(
     }
 }
 
-async fn verify_magic_link(
-    State(futureauth): State<Arc<FutureAuth>>,
+async fn verify_magic_link<DB: Backend>(
+    State(futureauth): State<Arc<FutureAuth<DB>>>,
     headers: HeaderMap,
     Json(body): Json<VerifyMagicLinkRequest>,
 ) -> impl IntoResponse {

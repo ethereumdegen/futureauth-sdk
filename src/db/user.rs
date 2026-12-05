@@ -1,112 +1,57 @@
-use sqlx::PgPool;
+use sqlx::Pool;
 
+use super::Backend;
 use crate::error::Result;
 use crate::models::User;
 
-pub async fn find_by_id(pool: &PgPool, id: &str) -> Result<Option<User>> {
-    let user = sqlx::query_as::<_, User>(r#"SELECT * FROM "user" WHERE id = $1"#)
-        .bind(id)
-        .fetch_optional(pool)
-        .await?;
-    Ok(user)
+pub async fn find_by_id<DB: Backend>(pool: &Pool<DB>, id: &str) -> Result<Option<User>> {
+    DB::find_user_by_id(pool, id).await
 }
 
-pub async fn find_by_email(pool: &PgPool, email: &str) -> Result<Option<User>> {
-    let user = sqlx::query_as::<_, User>(r#"SELECT * FROM "user" WHERE email = $1"#)
-        .bind(email)
-        .fetch_optional(pool)
-        .await?;
-    Ok(user)
+pub async fn find_by_email<DB: Backend>(pool: &Pool<DB>, email: &str) -> Result<Option<User>> {
+    DB::find_user_by_email(pool, email).await
 }
 
-pub async fn find_by_phone(pool: &PgPool, phone: &str) -> Result<Option<User>> {
-    let user = sqlx::query_as::<_, User>(r#"SELECT * FROM "user" WHERE phone_number = $1"#)
-        .bind(phone)
-        .fetch_optional(pool)
-        .await?;
-    Ok(user)
+pub async fn find_by_phone<DB: Backend>(pool: &Pool<DB>, phone: &str) -> Result<Option<User>> {
+    DB::find_user_by_phone(pool, phone).await
 }
 
-pub async fn find_or_create_by_email(pool: &PgPool, email: &str) -> Result<User> {
-    if let Some(user) = find_by_email(pool, email).await? {
-        if !user.email_verified {
-            sqlx::query(r#"UPDATE "user" SET email_verified = TRUE, updated_at = NOW() WHERE id = $1"#)
-                .bind(&user.id)
-                .execute(pool)
-                .await?;
-        }
-        return find_by_id(pool, &user.id).await.map(|u| u.unwrap());
-    }
-
-    let id = nanoid::nanoid!();
-    let user = sqlx::query_as::<_, User>(
-        r#"INSERT INTO "user" (id, email, name, email_verified)
-           VALUES ($1, $2, '', TRUE)
-           RETURNING *"#,
-    )
-    .bind(&id)
-    .bind(email)
-    .fetch_one(pool)
-    .await?;
-    Ok(user)
+/// Find the user with this email (marking the email verified) or create one.
+pub async fn find_or_create_by_email<DB: Backend>(pool: &Pool<DB>, email: &str) -> Result<User> {
+    DB::find_or_create_user_by_email(pool, email).await
 }
 
-pub async fn update_name(pool: &PgPool, user_id: &str, name: &str) -> Result<User> {
-    let user = sqlx::query_as::<_, User>(
-        r#"UPDATE "user" SET name = $2, updated_at = NOW() WHERE id = $1 RETURNING *"#,
-    )
-    .bind(user_id)
-    .bind(name)
-    .fetch_optional(pool)
-    .await?
-    .ok_or(crate::FutureAuthError::UserNotFound)?;
-    Ok(user)
+/// Find the user with this phone number (marking it verified) or create one.
+pub async fn find_or_create_by_phone<DB: Backend>(pool: &Pool<DB>, phone: &str) -> Result<User> {
+    DB::find_or_create_user_by_phone(pool, phone).await
 }
 
-pub async fn set_metadata(pool: &PgPool, user_id: &str, metadata: serde_json::Value) -> Result<User> {
-    let user = sqlx::query_as::<_, User>(
-        r#"UPDATE "user" SET metadata = $2, updated_at = NOW() WHERE id = $1 RETURNING *"#,
-    )
-    .bind(user_id)
-    .bind(metadata)
-    .fetch_optional(pool)
-    .await?
-    .ok_or(crate::FutureAuthError::UserNotFound)?;
-    Ok(user)
+pub async fn update_name<DB: Backend>(pool: &Pool<DB>, user_id: &str, name: &str) -> Result<User> {
+    DB::update_user_name(pool, user_id, name)
+        .await?
+        .ok_or(crate::FutureAuthError::UserNotFound)
 }
 
-pub async fn merge_metadata(pool: &PgPool, user_id: &str, patch: serde_json::Value) -> Result<User> {
-    let user = sqlx::query_as::<_, User>(
-        r#"UPDATE "user" SET metadata = metadata || $2, updated_at = NOW() WHERE id = $1 RETURNING *"#,
-    )
-    .bind(user_id)
-    .bind(patch)
-    .fetch_optional(pool)
-    .await?
-    .ok_or(crate::FutureAuthError::UserNotFound)?;
-    Ok(user)
+/// Replace the user's metadata entirely.
+pub async fn set_metadata<DB: Backend>(
+    pool: &Pool<DB>,
+    user_id: &str,
+    metadata: serde_json::Value,
+) -> Result<User> {
+    DB::set_user_metadata(pool, user_id, metadata)
+        .await?
+        .ok_or(crate::FutureAuthError::UserNotFound)
 }
 
-pub async fn find_or_create_by_phone(pool: &PgPool, phone: &str) -> Result<User> {
-    if let Some(user) = find_by_phone(pool, phone).await? {
-        if !user.phone_number_verified {
-            sqlx::query(r#"UPDATE "user" SET phone_number_verified = TRUE, updated_at = NOW() WHERE id = $1"#)
-                .bind(&user.id)
-                .execute(pool)
-                .await?;
-        }
-        return find_by_id(pool, &user.id).await.map(|u| u.unwrap());
-    }
-
-    let id = nanoid::nanoid!();
-    let user = sqlx::query_as::<_, User>(
-        r#"INSERT INTO "user" (id, phone_number, name, phone_number_verified)
-           VALUES ($1, $2, '', TRUE)
-           RETURNING *"#,
-    )
-    .bind(&id)
-    .bind(phone)
-    .fetch_one(pool)
-    .await?;
-    Ok(user)
+/// Shallow-merge `patch` into the user's metadata with Postgres `jsonb || jsonb`
+/// semantics on every backend: for two objects, keys in `patch` override existing
+/// keys and a `null` value is stored (not treated as a deletion).
+pub async fn merge_metadata<DB: Backend>(
+    pool: &Pool<DB>,
+    user_id: &str,
+    patch: serde_json::Value,
+) -> Result<User> {
+    DB::merge_user_metadata(pool, user_id, patch)
+        .await?
+        .ok_or(crate::FutureAuthError::UserNotFound)
 }
